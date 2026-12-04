@@ -5,6 +5,20 @@
  * disclosure text. Not legal advice. No compliance guarantee. */
 (function (root) {
   'use strict';
+  var HINTS = {
+    'ctl-dataset-sources-owners': 'Name each source or owner, or the kind of source.',
+    'ctl-purpose-description': 'Say how the data serves what the system is for.',
+    'ctl-datapoint-count': 'Ranges are fine. Give an estimate for datasets that keep growing.',
+    'ctl-datapoint-types': 'Labeled data: the label types. Unlabeled data: its general characteristics.',
+    'ctl-ip-protected-content': 'Copyright, trademark, patent, or entirely public domain.',
+    'ctl-dataset-licensing': 'Purchased, licensed, both, or neither.',
+    'ctl-personal-information': 'Yes or no, as defined in Civ. Code sec. 1798.140(v).',
+    'ctl-aggregate-consumer-information': 'Yes or no, as defined in Civ. Code sec. 1798.140(b).',
+    'ctl-cleaning-and-processing': 'What you changed and why it serves the system.',
+    'ctl-collection-period': 'Start and end. Say so if collection is ongoing.',
+    'ctl-first-use-dates': 'When each dataset was first used in development.',
+    'ctl-synthetic-data': 'Yes or no. You may add the purpose of the synthetic data.'
+  };
   var FIELDS = [
     ['ctl-dataset-sources-owners', '(a)(1)', 'Sources or owners of the datasets'],
     ['ctl-purpose-description', '(a)(2)', 'How the datasets further the intended purpose of the system'],
@@ -18,7 +32,20 @@
     ['ctl-collection-period', '(a)(10)', 'Time period of data collection (note if ongoing)'],
     ['ctl-first-use-dates', '(a)(11)', 'Dates the datasets were first used in development'],
     ['ctl-synthetic-data', '(a)(12)', 'Whether the system used or continuously uses synthetic data generation']
-  ].map(function (f) { return { id: f[0], sub: f[1], label: f[2] }; });
+  ].map(function (f) { return { id: f[0], sub: f[1], label: f[2], hint: HINTS[f[0]] || '' }; });
+
+  var STATUTE = {
+    citation: 'Cal. Civ. Code sec. 3111',
+    amendment: 'sec. 3111 as amended by AB 1170 (Stats. 2025, ch. 67), effective 2026-01-01',
+    url: 'https://leginfo.legislature.ca.gov/faces/codes_displaySection.xhtml?lawCode=CIV&sectionNum=3111.',
+    definitionsUrl: 'https://leginfo.legislature.ca.gov/faces/codes_displaySection.xhtml?lawCode=CIV&sectionNum=3110.'
+  };
+  var EXEMPTIONS = [
+    'a system or service whose sole purpose is security and integrity (sec. 3111(b)(1))',
+    'a system or service whose sole purpose is the operation of aircraft in the national airspace (sec. 3111(b)(2))',
+    'a system or service built for national security, military, or defense and made available only to a federal entity (sec. 3111(b)(3))'
+  ];
+  var MANIFEST_SCHEMA = 'deadlinesf.ab2013.disclosure/1';
 
   var STR = '\\(\\s*["\']([^"\']+)["\']';
   var SIGNALS = [
@@ -298,6 +325,76 @@
       '</a></div>';
   }
 
+
+  function isAnswered(v) { return v != null && String(v).trim() !== ''; }
+
+  function completeness(answers) {
+    answers = answers || {};
+    var present = [], omitted = [];
+    FIELDS.forEach(function (f) { (isAnswered(answers[f.id]) ? present : omitted).push(f.id); });
+    return { present: present, omitted: omitted, complete: omitted.length === 0, placeholders: validate(answers) };
+  }
+
+  function subOf(id) {
+    for (var i = 0; i < FIELDS.length; i++) if (FIELDS[i].id === id) return FIELDS[i].sub;
+    return id;
+  }
+
+  function toManifest(answers, meta) {
+    answers = answers || {}; meta = meta || {};
+    var c = completeness(answers);
+    return {
+      schema: MANIFEST_SCHEMA,
+      statute: { citation: STATUTE.citation, amendment: STATUTE.amendment, url: STATUTE.url },
+      developer: String(meta.developer || ''),
+      system: String(meta.system || ''),
+      version: String(meta.version || ''),
+      made_available_to_californians: String(meta.released || ''),
+      posted: String(meta.date || ''),
+      contact: String(meta.contact || ''),
+      items: FIELDS.map(function (f) {
+        return { id: f.id, ref: 'sec. 3111' + f.sub, label: f.label, answer: isAnswered(answers[f.id]) ? String(answers[f.id]).trim() : '' };
+      }),
+      complete: c.complete,
+      omitted: c.omitted.map(subOf)
+    };
+  }
+
+  // Checks a manifest object (from toManifest, or hand-written) against sec. 3111(a)(1)-(12).
+  function checkManifest(m) {
+    var problems = [];
+    if (!m || typeof m !== 'object') return { ok: false, problems: ['not a manifest object'], missing: [] };
+    if (m.schema !== MANIFEST_SCHEMA) problems.push('unknown schema: ' + String(m.schema));
+    var byId = {};
+    (Array.isArray(m.items) ? m.items : []).forEach(function (it) { if (it && it.id) byId[it.id] = it; });
+    var missing = [];
+    FIELDS.forEach(function (f) {
+      var it = byId[f.id];
+      if (!it || !isAnswered(it.answer)) { missing.push(f.sub); return; }
+      if (isPlaceholder(it.answer)) problems.push(f.sub + ' contains placeholder text');
+    });
+    if (missing.length) problems.push('unanswered: ' + missing.join(' '));
+    if (!isAnswered(m.developer)) problems.push('developer name is empty');
+    if (!isAnswered(m.system)) problems.push('system name is empty');
+    return { ok: problems.length === 0, problems: problems, missing: missing };
+  }
+
+  // Checks a rendered disclosure page or fragment: all twelve sections present once, not a draft, no placeholders.
+  function checkHtml(html) {
+    var h = String(html || '');
+    var problems = [], missing = [];
+    FIELDS.forEach(function (f) {
+      var n = h.split('data-control="' + f.id + '"').length - 1;
+      if (n === 0) missing.push(f.sub);
+      else if (n > 1) problems.push(f.sub + ' appears ' + n + ' times');
+    });
+    if (missing.length) problems.push('missing sections: ' + missing.join(' '));
+    if (/class="ab2013-disclosure__draft"/.test(h)) problems.push('page is marked as a draft');
+    if (/Sample only/i.test(h)) problems.push('page is marked as a sample');
+    if (isPlaceholder(h.replace(/<style[\s\S]*?<\/style>/gi, '').replace(/<[^>]+>/g, ' '))) problems.push('placeholder text found');
+    return { ok: problems.length === 0, problems: problems, missing: missing };
+  }
+
   function articleInner(answers, meta, brand) {
     var dev = esc(meta.developer || ''), sys = esc(meta.system || '');
     var present = [], omitted = [], rows = [];
@@ -312,14 +409,20 @@
     if (brand.logoDataUrl) {
       logo = '<img class="ab2013-disclosure__logo" src="' + brand.logoDataUrl + '" alt="' + (dev || 'Logo') + '">\n';
     }
-    var metaLine = [dev, sys].filter(Boolean).join(' · ');
-    var legal = 'Posted under Cal. Civ. Code sec. 3111.' +
-      (meta.date ? ' Updated ' + esc(meta.date) + '.' : '') +
+    var sysLabel = [sys, meta.version ? esc(meta.version) : ''].filter(Boolean).join(' ');
+    var metaLine = [dev, sysLabel].filter(Boolean).join(' · ');
+    var complete = omitted.length === 0;
+    var draft = complete ? '' : '<p class="ab2013-disclosure__draft" role="note"><strong>Draft, incomplete.</strong> Not yet a sec. 3111 disclosure. Unanswered: ' +
+      omitted.map(subOf).join(' ') + '.</p>\n';
+    var legal = (complete ? 'Posted under Cal. Civ. Code sec. 3111(a)(1)-(12).' : 'Draft. Not yet posted under Cal. Civ. Code sec. 3111.') +
+      (meta.released ? ' Made available to Californians ' + esc(meta.released) + '.' : '') +
+      (meta.date ? ' Posted ' + esc(meta.date) + '.' : '') +
       (meta.contact ? ' Contact ' + esc(meta.contact) + '.' : '');
     var html = '<article class="ab2013-disclosure" lang="en">\n' +
       '<header>\n' + logo +
       '<h1>Training data</h1>\n' +
       (metaLine ? '<p class="ab2013-disclosure__meta">' + metaLine + '</p>\n' : '') +
+      draft +
       '</header>\n' + rows.join('\n') + '\n' +
       '<footer>\n<p class="ab2013-disclosure__legal">' + legal + '</p>\n' +
       creditHtml() + '\n</footer>\n</article>\n';
@@ -334,6 +437,7 @@
     '.ab2013-disclosure h2{font-size:0.8em;line-height:1.35;letter-spacing:0.06em;text-transform:uppercase;margin:1.6em 0 0.6em;padding-top:1em;border-top:1px solid currentColor}',
     '.ab2013-disclosure__cite{letter-spacing:0.02em;text-transform:none;font-weight:500;margin-left:0.4em;opacity:0.75}',
     '.ab2013-disclosure p{margin:0;overflow-wrap:anywhere}',
+    '.ab2013-disclosure__draft{margin:0 0 1.5em;padding:0.6em 0.8em;border:2px solid currentColor;font-size:0.9em}',
     '.ab2013-disclosure__legal{margin:2em 0 0;font-size:0.85em}',
     '.ab2013-disclosure__logo{display:block;max-height:3em;width:auto;max-width:12em;object-fit:contain;margin:0 0 1.4em}',
     '.ab2013-disclosure__credit{margin-top:1.75em}',
@@ -363,6 +467,7 @@
       '.ab2013-disclosure h2{font-family:var(--ab2013-heading);font-weight:600;font-size:0.78rem;line-height:1.35;letter-spacing:0.08em;text-transform:uppercase;color:var(--ab2013-primary);border-top:1px solid var(--ab2013-accent);margin:1.75rem 0 0.65rem;padding-top:1rem}' +
       '.ab2013-disclosure__cite{letter-spacing:0.04em;text-transform:none;font-weight:500;color:var(--ab2013-accent);margin-left:0.4em}' +
       '.ab2013-disclosure p{margin:0;overflow-wrap:anywhere}' +
+      '.ab2013-disclosure__draft{margin:0 0 1.75rem;padding:0.7rem 0.9rem;border:2px solid var(--ab2013-accent);font-size:0.9rem}' +
       '.ab2013-disclosure__legal{margin:2.5rem 0 0;font-size:0.85rem;color:var(--ab2013-text)}' +
       '.ab2013-disclosure__credit{margin-top:2rem}' +
       '.ab2013-disclosure__credit a{display:flex;align-items:center;gap:0.75em;width:fit-content;max-width:100%;color:var(--ab2013-text);text-decoration:none;font-size:0.8rem}' +
@@ -403,6 +508,13 @@
 
   var api = {
     FIELDS: FIELDS,
+    STATUTE: STATUTE,
+    EXEMPTIONS: EXEMPTIONS,
+    MANIFEST_SCHEMA: MANIFEST_SCHEMA,
+    completeness: completeness,
+    toManifest: toManifest,
+    checkManifest: checkManifest,
+    checkHtml: checkHtml,
     scanText: scanText,
     render: render,
     validate: validate,
@@ -436,7 +548,7 @@
     FIELDS.forEach(function (f) {
       var w = document.createElement('label');
       w.className = 'f';
-      w.innerHTML = '<span>' + esc(f.label) + ' <i>' + f.sub + '</i></span><textarea rows="2" name="' + f.id + '" id="' + f.id + '"></textarea><small class="ev" id="ev-' + f.id + '"></small>';
+      w.innerHTML = '<span>' + esc(f.label) + ' <i>' + f.sub + '</i></span><textarea rows="2" name="' + f.id + '" id="' + f.id + '" placeholder="' + esc(f.hint) + '"></textarea><small class="ev" id="ev-' + f.id + '"></small>';
       form.appendChild(w);
     });
 
@@ -452,6 +564,11 @@
       return sanitizeFont(custom) || preset || FONT_PRESETS['system-sans'];
     }
 
+    function localDate() {
+      var d = new Date();
+      return d.getFullYear() + '-' + ('0' + (d.getMonth() + 1)).slice(-2) + '-' + ('0' + d.getDate()).slice(-2);
+    }
+
     function collect() {
       var answers = {};
       FIELDS.forEach(function (f) { answers[f.id] = $(f.id).value; });
@@ -461,7 +578,9 @@
         meta: {
           developer: $('dev').value,
           system: $('sys').value,
-          date: new Date().toISOString().slice(0, 10),
+          version: $('ver') ? $('ver').value : '',
+          released: $('rel') ? $('rel').value : '',
+          date: localDate(),
           contact: $('contact').value,
           mode: (modeEl && modeEl.value) || 'embed',
           brand: {
@@ -536,9 +655,9 @@
       }
     }
 
-    function download(out) {
-      var url = URL.createObjectURL(new Blob([out.html], { type: 'text/html' }));
-      var a = document.createElement('a'); a.href = url; a.download = 'training-data.html'; a.click();
+    function download(out, name, type, body) {
+      var url = URL.createObjectURL(new Blob([body == null ? out.html : body], { type: type || 'text/html' }));
+      var a = document.createElement('a'); a.href = url; a.download = name || 'training-data.html'; a.click();
       setTimeout(function () { URL.revokeObjectURL(url); }, 1500);
     }
 
@@ -580,7 +699,7 @@
       });
     });
 
-    ['font-heading', 'font-body', 'font-heading-custom', 'font-body-custom', 'dev', 'sys', 'contact'].forEach(function (id) {
+    ['font-heading', 'font-body', 'font-heading-custom', 'font-body-custom', 'dev', 'sys', 'ver', 'rel', 'contact'].forEach(function (id) {
       var el = $(id);
       if (el) el.addEventListener('input', refresh);
     });
@@ -627,6 +746,14 @@
         download(out);
         done(false);
       }
+    });
+
+    if ($('json')) $('json').addEventListener('click', function () {
+      var col = collect();
+      if (validate(col.answers).length) { $('status').textContent = 'Replace placeholder text.'; return; }
+      var m = toManifest(col.answers, col.meta);
+      download(null, 'training-data.json', 'application/json', JSON.stringify(m, null, 2) + '\n');
+      $('status').textContent = (12 - m.omitted.length) + '/12 · JSON';
     });
 
     $('make').addEventListener('click', function () {
