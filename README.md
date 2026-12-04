@@ -8,6 +8,21 @@ Free custom Cal. Civ. Code § 3111 training-data disclosure for DeadlineSF.
 - `ab2013-disclosure.html` is a clearly labeled sample disclosure made with the generator (not a real company disclosure). `/ab2013-disclosure` and `/training-data` serve that page. The cite line on the generator links to the official Cal. Civ. Code § 3111 text.
 - Tests: `node --test tests/*.mjs`.
 
+## Update 2026-12-04
+
+Checked against the official text of Cal. Civ. Code §§ 3110-3111 (§ 3111 as amended by AB 1170, Stats. 2025, ch. 67, effective 2026-01-01).
+
+- Incomplete output is now marked as a draft, with the unanswered items listed, and says "Not yet posted under Cal. Civ. Code sec. 3111." Before, a page with missing items still said "Posted under Cal. Civ. Code sec. 3111."
+- New version/release and "made available to Californians" fields. § 3111 requires a posting before each release or substantial modification, and the page now records which one it covers. The "Posted" date is the day it was generated.
+- A short note on the page names the three § 3111(b) exemptions (security and integrity only, aircraft operation only, federal-only national security).
+- Each field has a hint taken from the statute's wording (ranges allowed, estimates for growing datasets, label types vs general characteristics).
+- The cite link now goes straight to § 3111.
+- `JSON` button: downloads the same answers as a machine-readable file (`deadlinesf.ab2013.disclosure/1`).
+- `node tools/check-disclosure.mjs training-data.json|training-data.html`: checks that all twelve items are present once, none is placeholder text, and the page is not a draft or the sample. Exit 0 = complete, 1 = gaps, 2 = bad input. It checks completeness only, not whether the answers are true or sufficient.
+- The sample page no longer says it was posted under § 3111.
+
+Not covered: whether you are a "developer" under § 3110(b), whether a § 3111(b) exemption applies, or whether your answers are adequate. That is a legal call.
+
 ## For agents
 
 - MCP (streamable HTTP): https://deadlinesf.net/mcp — tools `get_catalog`, `request_free_patch`, `start_scan_checkout`
