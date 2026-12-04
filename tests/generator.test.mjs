@@ -50,7 +50,7 @@ test('answers are escaped, so they cannot inject markers or script', () => {
 });
 
 test('folder scan finds training signals with file and line', () => {
-  const py = 'from datasets import load_dataset\n\nds = load_dataset("example-org/sample-corpus")\nm = AutoModel.from_pretrained("openai/gpt-oss-20b")\ncfg = LoraConfig(r=8)\nt = SFTTrainer(model=m)\n';
+  const py = 'from datasets import load_dataset\n\nds = load_dataset("example-org/sample-corpus")\nm = AutoModel.from_pretrained("example-org/base-model")\ncfg = LoraConfig(r=8)\nt = SFTTrainer(model=m)\n';
   const hits = g.scanText('train.py', py);
   const kinds = hits.map((h) => h.kind);
   assert.deepEqual(kinds.sort(), ['adapter-training', 'base-model', 'hf-dataset', 'trainer']);
