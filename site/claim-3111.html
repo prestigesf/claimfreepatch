@@ -71,17 +71,6 @@ function install(){
 }
 document.getElementById('go').addEventListener('click',install);
 if(location.hash==='#claimed')install();
-const RAW='https://raw.githubusercontent.com/prestigesf/claimfreepatch/main/';
-async function ensure(e,file,name){
-  try{const r=await fetch(file,{method:'HEAD'});if(r.ok)return}catch(_){}
-  e.preventDefault();
-  const res=await fetch(RAW+file);const t=await res.text();
-  const url=URL.createObjectURL(new Blob([t],{type:'text/html'}));
-  const a=document.createElement('a');a.href=url;a.download=name;a.click();
-  setTimeout(()=>URL.revokeObjectURL(url),1500);
-}
-document.getElementById('dl').addEventListener('click',e=>ensure(e,'ab2013-disclosure.html','training-data-disclosure.html'));
-document.getElementById('badge').addEventListener('click',e=>ensure(e,'training-data-badge.html','training-data-badge.html'));
 try{
   const SR=window.SpeechRecognition||window.webkitSpeechRecognition;
   if(SR){const r=new SR();r.continuous=true;r.interimResults=false;r.lang='en-US';

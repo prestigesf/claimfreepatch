@@ -33,6 +33,8 @@
     ['ctl-first-use-dates', '(a)(11)', 'Dates the datasets were first used in development'],
     ['ctl-synthetic-data', '(a)(12)', 'Whether the system used or continuously uses synthetic data generation']
   ].map(function (f) { return { id: f[0], sub: f[1], label: f[2], hint: HINTS[f[0]] || '' }; });
+  var FIELD_BY_ID = Object.create(null);
+  FIELDS.forEach(function (f) { FIELD_BY_ID[f.id] = f; });
 
   var STATUTE = {
     citation: 'Cal. Civ. Code sec. 3111',
@@ -47,20 +49,22 @@
   ];
   var MANIFEST_SCHEMA = 'deadlinesf.ab2013.disclosure/1';
 
-  var STR = '\\(\\s*["\']([^"\']+)["\']';
+  var QUOTED = '[rRuUbBfF]{0,2}["\']([^"\']+)["\']';
   var SIGNALS = [
-    ['hf-dataset', new RegExp('\\bload_dataset' + STR, 'g'), ['ctl-dataset-sources-owners', 'ctl-datapoint-types', 'ctl-dataset-licensing']],
-    ['base-model', new RegExp('\\.from_pretrained' + STR, 'g'), ['ctl-dataset-sources-owners']],
+    ['hf-dataset', new RegExp('\\bload_dataset\\(\\s*(?:(?:path|name)\\s*=\\s*)?' + QUOTED, 'g'), ['ctl-dataset-sources-owners', 'ctl-datapoint-types', 'ctl-dataset-licensing']],
+    ['base-model', new RegExp('\\.from_pretrained\\(\\s*(?:pretrained_model_name_or_path\\s*=\\s*)?' + QUOTED, 'g'), ['ctl-dataset-sources-owners']],
     ['fine-tune-job', /\b(?:fine_tuning\.jobs\.create|fineTuning\.jobs\.create|FineTune\.create|fine_tunes\.create)\b/g, ['ctl-dataset-sources-owners']],
-    ['training-file', /\btraining_file\s*[=:]\s*["']([^"']+)["']/g, ['ctl-dataset-sources-owners']],
+    ['training-file', /\btraining_file\s*[=:]\s*[rRuUbBfF]{0,2}["']([^"']+)["']/g, ['ctl-dataset-sources-owners']],
     ['trainer', /\b(SFTTrainer|DPOTrainer|RewardTrainer|Seq2SeqTrainer|Trainer)\s*\(/g, ['ctl-cleaning-and-processing']],
     ['adapter-training', /\b(LoraConfig|get_peft_model|prepare_model_for_kbit_training)\s*\(/g, ['ctl-cleaning-and-processing']],
     ['synthetic-data', /\b(synthetic[_-]?data|generate_synthetic\w*|SyntheticDataGenerator)\b/gi, ['ctl-synthetic-data']]
   ];
   var CODE_EXT = /\.(py|ipynb|js|mjs|cjs|ts|tsx|jsx|yaml|yml|toml|json|sh|r|scala|java|go|rs)$/i;
   var DATA_EXT = /\.(jsonl|csv|tsv)$/i;
-  var SKIP_DIR = /(^|\/)(node_modules|\.git|\.venv|venv|__pycache__|dist|build)\//;
+  var SKIP_DIR = /(^|\/)(node_modules|\.git|\.hg|\.svn|\.venv|venv|__pycache__|\.mypy_cache|\.pytest_cache|\.tox|\.cache|\.next|\.nuxt|site-packages|bower_components|dist|build)\//;
   var MAX_BYTES = 2 * 1024 * 1024;
+  var SCAN_CONCURRENCY = 4;
+  var SCAN_FILE_CAP = 5000;
   var PLACEHOLDER = /\[\[|\]\]|\b(TBD|TODO|FIXME|lorem ipsum)\b/i;
 
   var CREDIT_HREF = 'https://deadlinesf.net';
@@ -103,29 +107,170 @@
 
   function isPlaceholder(v) { return PLACEHOLDER.test(String(v)); }
 
-  function scanText(path, text) {
-    var out = [];
-    if (SKIP_DIR.test(path)) return out;
-    if (DATA_EXT.test(path)) {
-      var n = text.split(/\r?\n/).filter(function (l) { return l.trim(); }).length;
-      if (/\.(csv|tsv)$/i.test(path) && n) n -= 1;
-      out.push({ kind: 'training-data-file', path: path, line: 1, value: n + ' records', items: ['ctl-datapoint-count', 'ctl-datapoint-types', 'ctl-dataset-sources-owners'] });
-      return out;
+  function lineStarts(text) {
+    var starts = [0];
+    for (var i = 0; i < text.length; i++) if (text.charCodeAt(i) === 10) starts.push(i + 1);
+    return starts;
+  }
+
+  function lineAt(starts, index) {
+    var lo = 0, hi = starts.length - 1;
+    while (lo < hi) {
+      var mid = (lo + hi + 1) >> 1;
+      if (starts[mid] <= index) lo = mid;
+      else hi = mid - 1;
     }
-    if (!CODE_EXT.test(path)) return out;
+    return lo + 1;
+  }
+
+  function countJsonl(text) {
+    var n = 0, start = 0;
+    for (var i = 0; i <= text.length; i++) {
+      var code = i === text.length ? 10 : text.charCodeAt(i);
+      if (code !== 10 && code !== 13) continue;
+      if (text.slice(start, i).trim()) n++;
+      if (code === 13 && text.charCodeAt(i + 1) === 10) i++;
+      start = i + 1;
+    }
+    return n;
+  }
+
+  function countDelimited(text) {
+    var rows = 0, inQuote = false, rowHas = false;
+    for (var i = 0; i < text.length; i++) {
+      var ch = text.charAt(i);
+      if (inQuote) {
+        if (ch === '"') {
+          if (text.charAt(i + 1) === '"') { i++; rowHas = true; }
+          else inQuote = false;
+        } else rowHas = true;
+      } else if (ch === '"') {
+        inQuote = true;
+      } else if (ch === '\n' || ch === '\r') {
+        if (ch === '\r' && text.charAt(i + 1) === '\n') i++;
+        if (rowHas) rows++;
+        rowHas = false;
+      } else if (ch !== ' ' && ch !== '\t') rowHas = true;
+    }
+    if (rowHas) rows++;
+    return rows ? rows - 1 : 0;
+  }
+
+  function notebookCells(text) {
+    var nb;
+    try { nb = JSON.parse(text); } catch (e) { return null; }
+    if (!nb || typeof nb !== 'object' || Array.isArray(nb) || !Array.isArray(nb.cells)) return null;
+    var cells = [];
+    nb.cells.forEach(function (cell, idx) {
+      if (!cell || typeof cell !== 'object' || Array.isArray(cell)) return;
+      if (cell.cell_type && cell.cell_type !== 'code') return;
+      var src = cell.source;
+      var s = '';
+      if (Array.isArray(src)) s = src.filter(function (part) { return typeof part === 'string'; }).join('');
+      else if (typeof src === 'string') s = src;
+      cells.push({ source: s, cell: idx + 1 });
+    });
+    return cells;
+  }
+
+  function scanSignals(path, text, out, cell) {
+    var starts = null;
     SIGNALS.forEach(function (s) {
-      s[1].lastIndex = 0;
-      var m;
-      while ((m = s[1].exec(text))) {
-        var line = text.slice(0, m.index).split('\n').length;
-        out.push({ kind: s[0], path: path, line: line, value: m[1] || m[0], items: s[2] });
+      var re = s[1];
+      re.lastIndex = 0;
+      try {
+        var m;
+        while ((m = re.exec(text))) {
+          if (m[0].length === 0) { re.lastIndex++; continue; }
+          if (!starts) starts = lineStarts(text);
+          var hit = { kind: s[0], path: path, line: lineAt(starts, m.index), value: m[1] || m[0], items: s[2] };
+          if (cell) hit.cell = cell;
+          out.push(hit);
+        }
+      } finally {
+        re.lastIndex = 0;
       }
     });
+  }
+
+  function scanText(path, text) {
+    var out = [];
+    path = String(path || '').replace(/\\/g, '/');
+    if (SKIP_DIR.test(path)) return out;
+    if (text == null) return out;
+    text = String(text);
+    if (DATA_EXT.test(path)) {
+      var n = /\.jsonl$/i.test(path) ? countJsonl(text) : countDelimited(text);
+      if (n > 0) out.push({ kind: 'training-data-file', path: path, line: 1, value: n + ' records', items: ['ctl-datapoint-count', 'ctl-datapoint-types', 'ctl-dataset-sources-owners'] });
+      return out;
+    }
+    if (/\.ipynb$/i.test(path)) {
+      var cells = notebookCells(text);
+      if (cells) {
+        cells.forEach(function (cell) { scanSignals(path, cell.source, out, cell.cell); });
+        return out;
+      }
+    }
+    if (!CODE_EXT.test(path)) return out;
+    scanSignals(path, text, out, 0);
     return out;
+  }
+
+  function scanSummary(res) {
+    res = res || {};
+    var note = (res.scanned || 0) + ' of ' + (res.total || 0) + ' files · ' + ((res.found && res.found.length) || 0) + ' signals · on this device';
+    if (res.failed) note += ' · ' + res.failed + ' unreadable';
+    if (res.capped) note += ' · stopped at ' + (res.cap || SCAN_FILE_CAP);
+    return note;
+  }
+
+  function scanFileList(files, readText, done, isCancelled, cap) {
+    files = files || [];
+    var limit = cap || SCAN_FILE_CAP;
+    var found = [], skipped = 0, failed = 0, started = 0, capped = false, queue = [];
+    for (var i = 0; i < files.length; i++) {
+      var file = files[i];
+      var p = file ? String(file.webkitRelativePath || file.name || '').replace(/\\/g, '/') : '';
+      if (!file || file.size > MAX_BYTES || SKIP_DIR.test(p) || !(CODE_EXT.test(p) || DATA_EXT.test(p))) { skipped++; continue; }
+      if (queue.length >= limit) { capped = true; skipped++; continue; }
+      queue.push({ file: file, path: p });
+    }
+    var active = 0, pending = 0, settled = false;
+    function finish() {
+      if (settled) return;
+      settled = true;
+      if (isCancelled && isCancelled()) return;
+      done({ found: found, scanned: started - failed, skipped: skipped, failed: failed, total: files.length, capped: capped, cap: limit });
+    }
+    function pump() {
+      if (settled) return;
+      if (isCancelled && isCancelled()) { settled = true; return; }
+      while (active < SCAN_CONCURRENCY && queue.length) {
+        var item = queue.shift();
+        active++;
+        pending++;
+        started++;
+        (function (path, file) {
+          Promise.resolve().then(function () { return readText(file); }).then(function (t) {
+            if (!settled) found = found.concat(scanText(path, t));
+          }).catch(function () { failed++; }).then(function () {
+            active--;
+            pending--;
+            if (settled) return;
+            if (isCancelled && isCancelled()) { settled = true; return; }
+            if (!queue.length && pending === 0) finish();
+            else pump();
+          });
+        })(item.path, item.file);
+      }
+      if (!queue.length && pending === 0) finish();
+    }
+    pump();
   }
 
   function validate(answers) {
     var bad = [];
+    if (!answers || typeof answers !== 'object') return bad;
     FIELDS.forEach(function (f) {
       var v = answers[f.id];
       if (v != null && String(v).trim() && isPlaceholder(v)) bad.push(f.id);
@@ -257,14 +402,46 @@
     return { ok: true };
   }
 
+  function logoKind(dataUrl) {
+    var m = /^data:image\/(png|jpeg|webp|gif);base64,/.exec(String(dataUrl || ''));
+    return m ? m[1] : '';
+  }
+
+  function logoHead(b64) {
+    var slice = String(b64 || '').slice(0, 20);
+    while (slice.length % 4) slice += '=';
+    var bin;
+    try { bin = atob(slice); } catch (e) { return null; }
+    var out = [];
+    for (var i = 0; i < bin.length && i < 12; i++) out.push(bin.charCodeAt(i) & 255);
+    return out;
+  }
+
+  function logoMagicOk(kind, bytes) {
+    if (!bytes) return false;
+    if (kind === 'png') {
+      return bytes.length >= 8 && bytes[0] === 0x89 && bytes[1] === 0x50 && bytes[2] === 0x4E && bytes[3] === 0x47 &&
+        bytes[4] === 0x0D && bytes[5] === 0x0A && bytes[6] === 0x1A && bytes[7] === 0x0A;
+    }
+    if (kind === 'jpeg') return bytes.length >= 3 && bytes[0] === 0xFF && bytes[1] === 0xD8 && bytes[2] === 0xFF;
+    if (kind === 'gif') return bytes.length >= 4 && bytes[0] === 0x47 && bytes[1] === 0x49 && bytes[2] === 0x46 && bytes[3] === 0x38;
+    if (kind === 'webp') {
+      return bytes.length >= 12 && bytes[0] === 0x52 && bytes[1] === 0x49 && bytes[2] === 0x46 && bytes[3] === 0x46 &&
+        bytes[8] === 0x57 && bytes[9] === 0x45 && bytes[10] === 0x42 && bytes[11] === 0x50;
+    }
+    return false;
+  }
+
   function validateLogoDataUrl(dataUrl, size) {
     if (!dataUrl) return { ok: true, dataUrl: '' };
     var s = String(dataUrl);
+    if (s.length > LOGO_MAX_BYTES * 2) return { ok: false, error: 'Use a smaller image' };
     if (!LOGO_DATAURL.test(s)) return { ok: false, error: 'Use PNG, JPEG, WebP, or GIF' };
     if (size != null && size > LOGO_MAX_BYTES) return { ok: false, error: 'Use a smaller image' };
     var b64 = s.split(',')[1] || '';
     var bytes = Math.floor(b64.length * 0.75);
     if (bytes > LOGO_MAX_BYTES) return { ok: false, error: 'Use a smaller image' };
+    if (!logoMagicOk(logoKind(s), logoHead(b64))) return { ok: false, error: 'Use PNG, JPEG, WebP, or GIF' };
     return { ok: true, dataUrl: s };
   }
 
@@ -317,12 +494,19 @@
       '</svg>';
   }
 
+  var creditSvgCache = '';
   function creditHtml() {
+    if (!creditSvgCache) creditSvgCache = qrSvg(CREDIT_HREF);
     return '<div class="ab2013-disclosure__credit">' +
       '<a href="' + CREDIT_HREF + '" rel="noopener noreferrer">' +
-      qrSvg(CREDIT_HREF) +
+      creditSvgCache +
       '<span>' + CREDIT_LABEL + '</span>' +
       '</a></div>';
+  }
+
+  function formatRatio(n) {
+    if (typeof n !== 'number' || !isFinite(n) || n < 0) return '0.00';
+    return (Math.floor(n * 100) / 100).toFixed(2);
   }
 
 
@@ -336,8 +520,57 @@
   }
 
   function subOf(id) {
-    for (var i = 0; i < FIELDS.length; i++) if (FIELDS[i].id === id) return FIELDS[i].sub;
-    return id;
+    return FIELD_BY_ID[id] ? FIELD_BY_ID[id].sub : id;
+  }
+
+  function asText(v) {
+    if (typeof v === 'string') return v;
+    if (typeof v === 'number' && isFinite(v)) return String(v);
+    if (typeof v === 'boolean') return v ? 'true' : 'false';
+    return '';
+  }
+
+  function flat(v) {
+    var s;
+    try { s = String(v == null ? '' : v); } catch (e) { s = ''; }
+    return s.replace(/[\u0000-\u001f]/g, ' ').slice(0, 80);
+  }
+
+  function stripHidden(html) {
+    return String(html || '')
+      .replace(/<!--[\s\S]*?(?:-->|$)/g, '')
+      .replace(/<script\b[^>]*>[\s\S]*?(?:<\/script>|$)/gi, '')
+      .replace(/<style\b[^>]*>[\s\S]*?(?:<\/style>|$)/gi, '')
+      .replace(/<textarea\b[^>]*>[\s\S]*?(?:<\/textarea>|$)/gi, '')
+      .replace(/<title\b[^>]*>[\s\S]*?(?:<\/title>|$)/gi, '');
+  }
+
+  function decodeEntities(s) {
+    return String(s).replace(/&(#x[0-9a-fA-F]+|#\d+|[a-zA-Z]+);/g, function (all, ent) {
+      var low = ent.toLowerCase();
+      if (low === 'amp') return '&';
+      if (low === 'lt') return '<';
+      if (low === 'gt') return '>';
+      if (low === 'quot') return '"';
+      if (low === 'apos') return "'";
+      if (ent.charAt(0) !== '#') return all;
+      var hex = ent.charAt(1) === 'x' || ent.charAt(1) === 'X';
+      var cp = parseInt(hex ? ent.slice(2) : ent.slice(1), hex ? 16 : 10);
+      if (!isFinite(cp) || cp <= 0 || cp > 0x10FFFF) return all;
+      if (cp > 0xFFFF) {
+        cp -= 0x10000;
+        return String.fromCharCode(0xD800 + (cp >> 10), 0xDC00 + (cp & 0x3FF));
+      }
+      return String.fromCharCode(cp);
+    });
+  }
+
+  function answerTextFromSection(sectionHtml) {
+    var open = /^<section\b[^>]*>/i.exec(sectionHtml);
+    var end = sectionHtml.search(/<\/section>$/i);
+    var inner = open && end > open[0].length ? sectionHtml.slice(open[0].length, end) : sectionHtml;
+    inner = inner.replace(/<h[1-6]\b[^>]*>[\s\S]*?<\/h[1-6]>/gi, ' ');
+    return decodeEntities(inner.replace(/<[^>]+>/g, ' ')).replace(/\s+/g, ' ').trim();
   }
 
   function toManifest(answers, meta) {
@@ -363,35 +596,62 @@
   // Checks a manifest object (from toManifest, or hand-written) against sec. 3111(a)(1)-(12).
   function checkManifest(m) {
     var problems = [];
-    if (!m || typeof m !== 'object') return { ok: false, problems: ['not a manifest object'], missing: [] };
-    if (m.schema !== MANIFEST_SCHEMA) problems.push('unknown schema: ' + String(m.schema));
-    var byId = {};
-    (Array.isArray(m.items) ? m.items : []).forEach(function (it) { if (it && it.id) byId[it.id] = it; });
+    if (!m || typeof m !== 'object' || Array.isArray(m)) return { ok: false, problems: ['not a manifest object'], missing: [] };
+    if (m.schema !== MANIFEST_SCHEMA) problems.push('unknown schema: ' + flat(m.schema));
+    var grouped = Object.create(null);
+    var items = Array.isArray(m.items) ? m.items : [];
+    items.forEach(function (it) {
+      if (!it || typeof it !== 'object' || Array.isArray(it)) return;
+      if (typeof it.id !== 'string' || !FIELD_BY_ID[it.id]) return;
+      if (!grouped[it.id]) grouped[it.id] = [];
+      grouped[it.id].push(it);
+    });
     var missing = [];
     FIELDS.forEach(function (f) {
-      var it = byId[f.id];
-      if (!it || !isAnswered(it.answer)) { missing.push(f.sub); return; }
-      if (isPlaceholder(it.answer)) problems.push(f.sub + ' contains placeholder text');
+      var list = grouped[f.id] || [];
+      if (list.length === 0) { missing.push(f.sub); return; }
+      if (list.length > 1) problems.push(f.sub + ' is duplicated');
+      var answered = false;
+      list.forEach(function (it) {
+        var text = asText(it.answer);
+        if (!isAnswered(text)) return;
+        answered = true;
+        if (isPlaceholder(text)) problems.push(f.sub + ' contains placeholder text');
+      });
+      if (!answered) missing.push(f.sub);
     });
     if (missing.length) problems.push('unanswered: ' + missing.join(' '));
-    if (!isAnswered(m.developer)) problems.push('developer name is empty');
-    if (!isAnswered(m.system)) problems.push('system name is empty');
+    if (!isAnswered(asText(m.developer))) problems.push('developer name is empty');
+    if (!isAnswered(asText(m.system))) problems.push('system name is empty');
     return { ok: problems.length === 0, problems: problems, missing: missing };
   }
 
-  // Checks a rendered disclosure page or fragment: all twelve sections present once, not a draft, no placeholders.
+  // Checks a rendered disclosure page or fragment: all twelve sections present once,
+  // each with answer text, not a draft, no placeholders. Copies in comments, scripts,
+  // styles, titles, or textareas do not count.
   function checkHtml(html) {
-    var h = String(html || '');
+    var h = stripHidden(html);
     var problems = [], missing = [];
     FIELDS.forEach(function (f) {
-      var n = h.split('data-control="' + f.id + '"').length - 1;
+      var re = new RegExp('<section\\b[^>]*\\bdata-control\\s*=\\s*["\']' + f.id + '["\'][^>]*>[\\s\\S]*?<\\/section>', 'gi');
+      var n = 0, filled = false, placeholder = false, m;
+      while ((m = re.exec(h))) {
+        n++;
+        var text = answerTextFromSection(m[0]);
+        if (text && isPlaceholder(text)) placeholder = true;
+        else if (text) filled = true;
+        if (m[0].length === 0) re.lastIndex++;
+      }
       if (n === 0) missing.push(f.sub);
       else if (n > 1) problems.push(f.sub + ' appears ' + n + ' times');
+      if (n > 0 && !filled && !placeholder) missing.push(f.sub);
+      if (placeholder) problems.push(f.sub + ' contains placeholder text');
     });
     if (missing.length) problems.push('missing sections: ' + missing.join(' '));
-    if (/class="ab2013-disclosure__draft"/.test(h)) problems.push('page is marked as a draft');
-    if (/Sample only/i.test(h)) problems.push('page is marked as a sample');
-    if (isPlaceholder(h.replace(/<style[\s\S]*?<\/style>/gi, '').replace(/<[^>]+>/g, ' '))) problems.push('placeholder text found');
+    if (/class\s*=\s*["'][^"']*\bab2013-disclosure__draft\b/.test(h)) problems.push('page is marked as a draft');
+    var visible = decodeEntities(h.replace(/<[^>]+>/g, ' ')).replace(/\s+/g, ' ');
+    if (/Sample only/i.test(visible)) problems.push('page is marked as a sample');
+    if (isPlaceholder(visible)) problems.push('placeholder text found');
     return { ok: problems.length === 0, problems: problems, missing: missing };
   }
 
@@ -478,7 +738,8 @@
   }
 
   function render(answers, meta) {
-    meta = meta || {};
+    if (!answers || typeof answers !== 'object') answers = {};
+    if (!meta || typeof meta !== 'object') meta = {};
     var bad = validate(answers);
     if (bad.length) throw new Error('placeholder text in: ' + bad.join(', '));
     var mode = meta.mode === 'standalone' ? 'standalone' : 'embed';
@@ -516,6 +777,8 @@
     checkManifest: checkManifest,
     checkHtml: checkHtml,
     scanText: scanText,
+    scanFileList: scanFileList,
+    scanSummary: scanSummary,
     render: render,
     validate: validate,
     isPlaceholder: isPlaceholder,
@@ -536,7 +799,8 @@
     validateLogoDataUrl: validateLogoDataUrl,
     normalizeBrand: normalizeBrand,
     qrSvg: qrSvg,
-    makeQr: makeQr
+    makeQr: makeQr,
+    formatRatio: formatRatio
   };
   if (typeof module !== 'undefined' && module.exports) module.exports = api;
   root.DSFPatch = api;
@@ -640,7 +904,7 @@
         setPreview(out, col.meta.brand);
         if (contrast) {
           if (out.mode === 'standalone' && !out.contrast.pass) {
-            contrast.textContent = 'Contrast ' + out.contrast.min.toFixed(1) + ':1 — below 4.5:1';
+            contrast.textContent = 'Contrast ' + formatRatio(out.contrast.min) + ':1 — below 4.5:1';
           } else if (out.mode === 'standalone') {
             contrast.textContent = '';
           } else {
@@ -655,29 +919,53 @@
       }
     }
 
+    var lastDownloadUrl = null;
     function download(out, name, type, body) {
+      if (lastDownloadUrl) URL.revokeObjectURL(lastDownloadUrl);
       var url = URL.createObjectURL(new Blob([body == null ? out.html : body], { type: type || 'text/html' }));
-      var a = document.createElement('a'); a.href = url; a.download = name || 'training-data.html'; a.click();
-      setTimeout(function () { URL.revokeObjectURL(url); }, 1500);
+      lastDownloadUrl = url;
+      var a = document.createElement('a');
+      a.href = url;
+      a.download = name || 'training-data.html';
+      document.body.appendChild(a);
+      a.click();
+      document.body.removeChild(a);
+      setTimeout(function () {
+        if (lastDownloadUrl === url) { URL.revokeObjectURL(url); lastDownloadUrl = null; }
+      }, 60000);
     }
 
-    $('folder').addEventListener('change', function (e) {
-      var files = Array.prototype.slice.call(e.target.files || []);
-      var found = [], pending = 0;
-      var done = function () {
-        $('scanned').textContent = files.length + ' files · ' + found.length + ' signals · on this device';
-        FIELDS.forEach(function (f) {
-          var hits = found.filter(function (h) { return h.items.indexOf(f.id) >= 0; }).slice(0, 4);
-          $('ev-' + f.id).textContent = hits.map(function (h) { return h.value + ' — ' + h.path + ':' + h.line; }).join(' · ');
-        });
-      };
-      files.forEach(function (file) {
-        var p = file.webkitRelativePath || file.name;
-        if (file.size > MAX_BYTES || SKIP_DIR.test(p) || !(CODE_EXT.test(p) || DATA_EXT.test(p))) return;
-        pending++;
-        file.text().then(function (t) { found = found.concat(scanText(p, t)); }).catch(function () {}).then(function () { if (--pending === 0) done(); });
+    var scanGen = 0;
+    function readFileText(file) {
+      if (file && typeof file.text === 'function') return file.text();
+      return new Promise(function (resolve, reject) {
+        if (typeof FileReader === 'undefined') { reject(new Error('unreadable')); return; }
+        var reader = new FileReader();
+        reader.onload = function () { resolve(String(reader.result || '')); };
+        reader.onerror = function () { reject(reader.error || new Error('unreadable')); };
+        try { reader.readAsText(file); } catch (err) { reject(err); }
       });
-      if (!pending) done();
+    }
+    var folderInput = $('folder');
+    if (folderInput) folderInput.addEventListener('change', function (e) {
+      var gen = ++scanGen;
+      var files = Array.prototype.slice.call(e.target.files || []);
+      scanFileList(files, readFileText, function (res) {
+        if (gen !== scanGen) return;
+        if ($('scanned')) $('scanned').textContent = scanSummary(res);
+        FIELDS.forEach(function (f) {
+          var slot = $('ev-' + f.id);
+          if (!slot) return;
+          var hits = [], i;
+          for (i = 0; i < res.found.length && hits.length < 4; i++) {
+            if (res.found[i].items.indexOf(f.id) >= 0) hits.push(res.found[i]);
+          }
+          slot.textContent = hits.map(function (h) {
+            var at = h.cell ? 'cell ' + h.cell + ' line ' + h.line : String(h.line);
+            return h.value + ' — ' + h.path + ':' + at;
+          }).join(' · ');
+        });
+      }, function () { return gen !== scanGen; });
     });
 
     document.querySelectorAll('input[name="mode"]').forEach(function (el) {
@@ -705,7 +993,7 @@
     });
     form.addEventListener('input', refresh);
 
-    $('css-brand').addEventListener('input', function () {
+    if ($('css-brand')) $('css-brand').addEventListener('input', function () {
       var parsed = parseBrandCss($('css-brand').value);
       if (parsed.primary) { $('c-primary').value = parsed.primary; $('c-primary-hex').value = parsed.primary; }
       if (parsed.text) { $('c-text').value = parsed.text; $('c-text-hex').value = parsed.text; }
@@ -716,7 +1004,7 @@
       refresh();
     });
 
-    $('logo').addEventListener('change', function (e) {
+    if ($('logo')) $('logo').addEventListener('change', function (e) {
       var file = e.target.files && e.target.files[0];
       logoDataUrl = '';
       var note = $('logo-status');
@@ -731,10 +1019,15 @@
         if (note) note.textContent = '';
         refresh();
       };
+      reader.onerror = function () {
+        logoDataUrl = '';
+        if (note) note.textContent = 'Could not read the image';
+        refresh();
+      };
       reader.readAsDataURL(file);
     });
 
-    $('copy').addEventListener('click', function () {
+    if ($('copy')) $('copy').addEventListener('click', function () {
       var out = refresh();
       if (!out) return;
       var done = function (ok) {
@@ -756,7 +1049,7 @@
       $('status').textContent = (12 - m.omitted.length) + '/12 · JSON';
     });
 
-    $('make').addEventListener('click', function () {
+    if ($('make')) $('make').addEventListener('click', function () {
       var out = refresh();
       if (!out) return;
       download(out);
