@@ -49,20 +49,22 @@
   ];
   var MANIFEST_SCHEMA = 'deadlinesf.ab2013.disclosure/1';
 
-  var STR = '\\(\\s*["\']([^"\']+)["\']';
+  var QUOTED = '[rRuUbBfF]{0,2}["\']([^"\']+)["\']';
   var SIGNALS = [
-    ['hf-dataset', new RegExp('\\bload_dataset' + STR, 'g'), ['ctl-dataset-sources-owners', 'ctl-datapoint-types', 'ctl-dataset-licensing']],
-    ['base-model', new RegExp('\\.from_pretrained' + STR, 'g'), ['ctl-dataset-sources-owners']],
+    ['hf-dataset', new RegExp('\\bload_dataset\\(\\s*(?:(?:path|name)\\s*=\\s*)?' + QUOTED, 'g'), ['ctl-dataset-sources-owners', 'ctl-datapoint-types', 'ctl-dataset-licensing']],
+    ['base-model', new RegExp('\\.from_pretrained\\(\\s*(?:pretrained_model_name_or_path\\s*=\\s*)?' + QUOTED, 'g'), ['ctl-dataset-sources-owners']],
     ['fine-tune-job', /\b(?:fine_tuning\.jobs\.create|fineTuning\.jobs\.create|FineTune\.create|fine_tunes\.create)\b/g, ['ctl-dataset-sources-owners']],
-    ['training-file', /\btraining_file\s*[=:]\s*["']([^"']+)["']/g, ['ctl-dataset-sources-owners']],
+    ['training-file', /\btraining_file\s*[=:]\s*[rRuUbBfF]{0,2}["']([^"']+)["']/g, ['ctl-dataset-sources-owners']],
     ['trainer', /\b(SFTTrainer|DPOTrainer|RewardTrainer|Seq2SeqTrainer|Trainer)\s*\(/g, ['ctl-cleaning-and-processing']],
     ['adapter-training', /\b(LoraConfig|get_peft_model|prepare_model_for_kbit_training)\s*\(/g, ['ctl-cleaning-and-processing']],
     ['synthetic-data', /\b(synthetic[_-]?data|generate_synthetic\w*|SyntheticDataGenerator)\b/gi, ['ctl-synthetic-data']]
   ];
   var CODE_EXT = /\.(py|ipynb|js|mjs|cjs|ts|tsx|jsx|yaml|yml|toml|json|sh|r|scala|java|go|rs)$/i;
   var DATA_EXT = /\.(jsonl|csv|tsv)$/i;
-  var SKIP_DIR = /(^|\/)(node_modules|\.git|\.venv|venv|__pycache__|dist|build)\//;
+  var SKIP_DIR = /(^|\/)(node_modules|\.git|\.hg|\.svn|\.venv|venv|__pycache__|\.mypy_cache|\.pytest_cache|\.tox|\.cache|\.next|\.nuxt|site-packages|bower_components|dist|build)\//;
   var MAX_BYTES = 2 * 1024 * 1024;
+  var SCAN_CONCURRENCY = 4;
+  var SCAN_FILE_CAP = 5000;
   var PLACEHOLDER = /\[\[|\]\]|\b(TBD|TODO|FIXME|lorem ipsum)\b/i;
 
   var CREDIT_HREF = 'https://deadlinesf.net';
@@ -105,25 +107,165 @@
 
   function isPlaceholder(v) { return PLACEHOLDER.test(String(v)); }
 
-  function scanText(path, text) {
-    var out = [];
-    if (SKIP_DIR.test(path)) return out;
-    if (DATA_EXT.test(path)) {
-      var n = text.split(/\r?\n/).filter(function (l) { return l.trim(); }).length;
-      if (/\.(csv|tsv)$/i.test(path) && n) n -= 1;
-      out.push({ kind: 'training-data-file', path: path, line: 1, value: n + ' records', items: ['ctl-datapoint-count', 'ctl-datapoint-types', 'ctl-dataset-sources-owners'] });
-      return out;
+  function lineStarts(text) {
+    var starts = [0];
+    for (var i = 0; i < text.length; i++) if (text.charCodeAt(i) === 10) starts.push(i + 1);
+    return starts;
+  }
+
+  function lineAt(starts, index) {
+    var lo = 0, hi = starts.length - 1;
+    while (lo < hi) {
+      var mid = (lo + hi + 1) >> 1;
+      if (starts[mid] <= index) lo = mid;
+      else hi = mid - 1;
     }
-    if (!CODE_EXT.test(path)) return out;
+    return lo + 1;
+  }
+
+  function countJsonl(text) {
+    var n = 0, start = 0;
+    for (var i = 0; i <= text.length; i++) {
+      var code = i === text.length ? 10 : text.charCodeAt(i);
+      if (code !== 10 && code !== 13) continue;
+      if (text.slice(start, i).trim()) n++;
+      if (code === 13 && text.charCodeAt(i + 1) === 10) i++;
+      start = i + 1;
+    }
+    return n;
+  }
+
+  function countDelimited(text) {
+    var rows = 0, inQuote = false, rowHas = false;
+    for (var i = 0; i < text.length; i++) {
+      var ch = text.charAt(i);
+      if (inQuote) {
+        if (ch === '"') {
+          if (text.charAt(i + 1) === '"') { i++; rowHas = true; }
+          else inQuote = false;
+        } else rowHas = true;
+      } else if (ch === '"') {
+        inQuote = true;
+      } else if (ch === '\n' || ch === '\r') {
+        if (ch === '\r' && text.charAt(i + 1) === '\n') i++;
+        if (rowHas) rows++;
+        rowHas = false;
+      } else if (ch !== ' ' && ch !== '\t') rowHas = true;
+    }
+    if (rowHas) rows++;
+    return rows ? rows - 1 : 0;
+  }
+
+  function notebookCells(text) {
+    var nb;
+    try { nb = JSON.parse(text); } catch (e) { return null; }
+    if (!nb || typeof nb !== 'object' || Array.isArray(nb) || !Array.isArray(nb.cells)) return null;
+    var cells = [];
+    nb.cells.forEach(function (cell, idx) {
+      if (!cell || typeof cell !== 'object' || Array.isArray(cell)) return;
+      if (cell.cell_type && cell.cell_type !== 'code') return;
+      var src = cell.source;
+      var s = '';
+      if (Array.isArray(src)) s = src.filter(function (part) { return typeof part === 'string'; }).join('');
+      else if (typeof src === 'string') s = src;
+      cells.push({ source: s, cell: idx + 1 });
+    });
+    return cells;
+  }
+
+  function scanSignals(path, text, out, cell) {
+    var starts = null;
     SIGNALS.forEach(function (s) {
-      s[1].lastIndex = 0;
-      var m;
-      while ((m = s[1].exec(text))) {
-        var line = text.slice(0, m.index).split('\n').length;
-        out.push({ kind: s[0], path: path, line: line, value: m[1] || m[0], items: s[2] });
+      var re = s[1];
+      re.lastIndex = 0;
+      try {
+        var m;
+        while ((m = re.exec(text))) {
+          if (m[0].length === 0) { re.lastIndex++; continue; }
+          if (!starts) starts = lineStarts(text);
+          var hit = { kind: s[0], path: path, line: lineAt(starts, m.index), value: m[1] || m[0], items: s[2] };
+          if (cell) hit.cell = cell;
+          out.push(hit);
+        }
+      } finally {
+        re.lastIndex = 0;
       }
     });
+  }
+
+  function scanText(path, text) {
+    var out = [];
+    path = String(path || '').replace(/\\/g, '/');
+    if (SKIP_DIR.test(path)) return out;
+    if (text == null) return out;
+    text = String(text);
+    if (DATA_EXT.test(path)) {
+      var n = /\.jsonl$/i.test(path) ? countJsonl(text) : countDelimited(text);
+      if (n > 0) out.push({ kind: 'training-data-file', path: path, line: 1, value: n + ' records', items: ['ctl-datapoint-count', 'ctl-datapoint-types', 'ctl-dataset-sources-owners'] });
+      return out;
+    }
+    if (/\.ipynb$/i.test(path)) {
+      var cells = notebookCells(text);
+      if (cells) {
+        cells.forEach(function (cell) { scanSignals(path, cell.source, out, cell.cell); });
+        return out;
+      }
+    }
+    if (!CODE_EXT.test(path)) return out;
+    scanSignals(path, text, out, 0);
     return out;
+  }
+
+  function scanSummary(res) {
+    res = res || {};
+    var note = (res.scanned || 0) + ' of ' + (res.total || 0) + ' files · ' + ((res.found && res.found.length) || 0) + ' signals · on this device';
+    if (res.failed) note += ' · ' + res.failed + ' unreadable';
+    if (res.capped) note += ' · stopped at ' + (res.cap || SCAN_FILE_CAP);
+    return note;
+  }
+
+  function scanFileList(files, readText, done, isCancelled, cap) {
+    files = files || [];
+    var limit = cap || SCAN_FILE_CAP;
+    var found = [], skipped = 0, failed = 0, started = 0, capped = false, queue = [];
+    for (var i = 0; i < files.length; i++) {
+      var file = files[i];
+      var p = file ? String(file.webkitRelativePath || file.name || '').replace(/\\/g, '/') : '';
+      if (!file || file.size > MAX_BYTES || SKIP_DIR.test(p) || !(CODE_EXT.test(p) || DATA_EXT.test(p))) { skipped++; continue; }
+      if (queue.length >= limit) { capped = true; skipped++; continue; }
+      queue.push({ file: file, path: p });
+    }
+    var active = 0, pending = 0, settled = false;
+    function finish() {
+      if (settled) return;
+      settled = true;
+      if (isCancelled && isCancelled()) return;
+      done({ found: found, scanned: started - failed, skipped: skipped, failed: failed, total: files.length, capped: capped, cap: limit });
+    }
+    function pump() {
+      if (settled) return;
+      if (isCancelled && isCancelled()) { settled = true; return; }
+      while (active < SCAN_CONCURRENCY && queue.length) {
+        var item = queue.shift();
+        active++;
+        pending++;
+        started++;
+        (function (path, file) {
+          Promise.resolve().then(function () { return readText(file); }).then(function (t) {
+            if (!settled) found = found.concat(scanText(path, t));
+          }).catch(function () { failed++; }).then(function () {
+            active--;
+            pending--;
+            if (settled) return;
+            if (isCancelled && isCancelled()) { settled = true; return; }
+            if (!queue.length && pending === 0) finish();
+            else pump();
+          });
+        })(item.path, item.file);
+      }
+      if (!queue.length && pending === 0) finish();
+    }
+    pump();
   }
 
   function validate(answers) {
@@ -596,6 +738,8 @@
     checkManifest: checkManifest,
     checkHtml: checkHtml,
     scanText: scanText,
+    scanFileList: scanFileList,
+    scanSummary: scanSummary,
     render: render,
     validate: validate,
     isPlaceholder: isPlaceholder,
@@ -741,23 +885,37 @@
       setTimeout(function () { URL.revokeObjectURL(url); }, 1500);
     }
 
-    $('folder').addEventListener('change', function (e) {
-      var files = Array.prototype.slice.call(e.target.files || []);
-      var found = [], pending = 0;
-      var done = function () {
-        $('scanned').textContent = files.length + ' files · ' + found.length + ' signals · on this device';
-        FIELDS.forEach(function (f) {
-          var hits = found.filter(function (h) { return h.items.indexOf(f.id) >= 0; }).slice(0, 4);
-          $('ev-' + f.id).textContent = hits.map(function (h) { return h.value + ' — ' + h.path + ':' + h.line; }).join(' · ');
-        });
-      };
-      files.forEach(function (file) {
-        var p = file.webkitRelativePath || file.name;
-        if (file.size > MAX_BYTES || SKIP_DIR.test(p) || !(CODE_EXT.test(p) || DATA_EXT.test(p))) return;
-        pending++;
-        file.text().then(function (t) { found = found.concat(scanText(p, t)); }).catch(function () {}).then(function () { if (--pending === 0) done(); });
+    var scanGen = 0;
+    function readFileText(file) {
+      if (file && typeof file.text === 'function') return file.text();
+      return new Promise(function (resolve, reject) {
+        if (typeof FileReader === 'undefined') { reject(new Error('unreadable')); return; }
+        var reader = new FileReader();
+        reader.onload = function () { resolve(String(reader.result || '')); };
+        reader.onerror = function () { reject(reader.error || new Error('unreadable')); };
+        try { reader.readAsText(file); } catch (err) { reject(err); }
       });
-      if (!pending) done();
+    }
+    var folderInput = $('folder');
+    if (folderInput) folderInput.addEventListener('change', function (e) {
+      var gen = ++scanGen;
+      var files = Array.prototype.slice.call(e.target.files || []);
+      scanFileList(files, readFileText, function (res) {
+        if (gen !== scanGen) return;
+        if ($('scanned')) $('scanned').textContent = scanSummary(res);
+        FIELDS.forEach(function (f) {
+          var slot = $('ev-' + f.id);
+          if (!slot) return;
+          var hits = [], i;
+          for (i = 0; i < res.found.length && hits.length < 4; i++) {
+            if (res.found[i].items.indexOf(f.id) >= 0) hits.push(res.found[i]);
+          }
+          slot.textContent = hits.map(function (h) {
+            var at = h.cell ? 'cell ' + h.cell + ' line ' + h.line : String(h.line);
+            return h.value + ' — ' + h.path + ':' + at;
+          }).join(' · ');
+        });
+      }, function () { return gen !== scanGen; });
     });
 
     document.querySelectorAll('input[name="mode"]').forEach(function (el) {
@@ -785,7 +943,7 @@
     });
     form.addEventListener('input', refresh);
 
-    $('css-brand').addEventListener('input', function () {
+    if ($('css-brand')) $('css-brand').addEventListener('input', function () {
       var parsed = parseBrandCss($('css-brand').value);
       if (parsed.primary) { $('c-primary').value = parsed.primary; $('c-primary-hex').value = parsed.primary; }
       if (parsed.text) { $('c-text').value = parsed.text; $('c-text-hex').value = parsed.text; }
@@ -796,7 +954,7 @@
       refresh();
     });
 
-    $('logo').addEventListener('change', function (e) {
+    if ($('logo')) $('logo').addEventListener('change', function (e) {
       var file = e.target.files && e.target.files[0];
       logoDataUrl = '';
       var note = $('logo-status');
@@ -814,7 +972,7 @@
       reader.readAsDataURL(file);
     });
 
-    $('copy').addEventListener('click', function () {
+    if ($('copy')) $('copy').addEventListener('click', function () {
       var out = refresh();
       if (!out) return;
       var done = function (ok) {
@@ -836,7 +994,7 @@
       $('status').textContent = (12 - m.omitted.length) + '/12 · JSON';
     });
 
-    $('make').addEventListener('click', function () {
+    if ($('make')) $('make').addEventListener('click', function () {
       var out = refresh();
       if (!out) return;
       download(out);
