@@ -74,6 +74,84 @@ test('render and validate tolerate a missing answers object', () => {
   assert.match(out.fragment, /ab2013-disclosure__draft/);
 });
 
+test('folder scan reads notebooks, keyword arguments, quoted csv rows, and skips dependency dirs', () => {
+  const py = 'ds = load_dataset(path="example-org/sample-corpus")\nload_dataset(r"example-org/other")\n';
+  const named = g.scanText('train.py', py);
+  assert.deepEqual(named.filter((h) => h.kind === 'hf-dataset').map((h) => h.value), ['example-org/sample-corpus', 'example-org/other']);
+  const model = g.scanText('m.py', 'm = AutoModel.from_pretrained(\n  pretrained_model_name_or_path="example-org/base-model"\n)\n');
+  assert.equal(model[0].kind, 'base-model');
+  assert.equal(model[0].value, 'example-org/base-model');
+  assert.equal(model[0].line, 1);
+
+  const nb = JSON.stringify({
+    cells: [
+      { cell_type: 'markdown', source: ['load_dataset("ignore-me/markdown")\n'] },
+      { cell_type: 'code', source: ['ds = load_dataset("example-org/sample-corpus")\n', 'm = AutoModel.from_pretrained("example-org/base-model")\n'] }
+    ]
+  });
+  const cells = g.scanText('train.ipynb', nb);
+  assert.deepEqual(cells.map((h) => h.kind).sort(), ['base-model', 'hf-dataset']);
+  assert.equal(cells.find((h) => h.kind === 'hf-dataset').cell, 2);
+  assert.equal(cells.find((h) => h.kind === 'hf-dataset').line, 1);
+  assert.equal(cells.find((h) => h.kind === 'hf-dataset').value, 'example-org/sample-corpus');
+  assert.deepEqual(g.scanText('train.ipynb', '{not json'), []);
+
+  const csv = g.scanText('data/train.csv', 'h1,h2\n"hello\nworld",1\n2,3\n');
+  assert.equal(csv[0].value, '2 records');
+  assert.deepEqual(g.scanText('only-header.csv', 'h1,h2\n'), []);
+  assert.equal(g.scanText('data/train.jsonl', '{"a":1}\n{"a":2}\n\n{"a":3}\n')[0].value, '3 records');
+
+  const sample = 'ds = load_dataset("example-org/sample-corpus")\n';
+  assert.deepEqual(g.scanText('pkg/site-packages/train.py', sample), []);
+  assert.deepEqual(g.scanText('app/.next/train.py', sample), []);
+  assert.deepEqual(g.scanText('node_modules\\pkg\\train.py', sample), []);
+  assert.ok(g.scanText('src/train.py', sample).length > 0);
+});
+
+test('folder scan limits concurrency, counts unreadable files, and ignores a cancelled run', async () => {
+  const files = [];
+  for (let i = 0; i < 8; i++) files.push({ name: 't' + i + '.py', size: 40 });
+  files.push({ name: 'bad.py', size: 10 });
+  files.push({ name: 'notes.md', size: 10 });
+  let active = 0;
+  let max = 0;
+  let release;
+  const gate = new Promise((resolve) => { release = resolve; });
+  const donePromise = new Promise((resolve) => {
+    g.scanFileList(files, (file) => {
+      if (file.name === 'bad.py') return Promise.reject(new Error('unreadable'));
+      active += 1;
+      if (active > max) max = active;
+      return gate.then(() => { active -= 1; return 'load_dataset("example-org/sample-corpus")\n'; });
+    }, resolve, null, 100);
+  });
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(max, 4);
+  release();
+  const done = await donePromise;
+  assert.equal(done.found.length, 8);
+  assert.equal(done.failed, 1);
+  assert.equal(done.skipped, 1);
+  assert.equal(done.capped, false);
+
+  const cappedFiles = [];
+  for (let i = 0; i < 5; i++) cappedFiles.push({ name: 'c' + i + '.py', size: 10 });
+  const capped = await new Promise((resolve) => {
+    g.scanFileList(cappedFiles, () => Promise.resolve('x = 1\n'), resolve, null, 2);
+  });
+  assert.equal(capped.capped, true);
+  assert.equal(capped.scanned, 2);
+  assert.match(g.scanSummary(capped), /2 of 5 files · 0 signals · on this device · stopped at 2/);
+
+  let published = 0;
+  let open;
+  const hold = new Promise((resolve) => { open = resolve; });
+  g.scanFileList([{ name: 'a.py', size: 5 }], () => hold.then(() => 'load_dataset("example-org/sample-corpus")\n'), () => { published += 1; }, () => true);
+  open();
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(published, 0);
+});
+
 test('cli rejects a directory and an oversized file, and accepts a JSON BOM', () => {
   const dir = mkdtempSync(join(tmpdir(), 'ab2013-cli-'));
   const asDir = cli(dir);
