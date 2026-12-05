@@ -33,6 +33,8 @@
     ['ctl-first-use-dates', '(a)(11)', 'Dates the datasets were first used in development'],
     ['ctl-synthetic-data', '(a)(12)', 'Whether the system used or continuously uses synthetic data generation']
   ].map(function (f) { return { id: f[0], sub: f[1], label: f[2], hint: HINTS[f[0]] || '' }; });
+  var FIELD_BY_ID = Object.create(null);
+  FIELDS.forEach(function (f) { FIELD_BY_ID[f.id] = f; });
 
   var STATUTE = {
     citation: 'Cal. Civ. Code sec. 3111',
@@ -126,6 +128,7 @@
 
   function validate(answers) {
     var bad = [];
+    if (!answers || typeof answers !== 'object') return bad;
     FIELDS.forEach(function (f) {
       var v = answers[f.id];
       if (v != null && String(v).trim() && isPlaceholder(v)) bad.push(f.id);
@@ -336,8 +339,57 @@
   }
 
   function subOf(id) {
-    for (var i = 0; i < FIELDS.length; i++) if (FIELDS[i].id === id) return FIELDS[i].sub;
-    return id;
+    return FIELD_BY_ID[id] ? FIELD_BY_ID[id].sub : id;
+  }
+
+  function asText(v) {
+    if (typeof v === 'string') return v;
+    if (typeof v === 'number' && isFinite(v)) return String(v);
+    if (typeof v === 'boolean') return v ? 'true' : 'false';
+    return '';
+  }
+
+  function flat(v) {
+    var s;
+    try { s = String(v == null ? '' : v); } catch (e) { s = ''; }
+    return s.replace(/[\u0000-\u001f]/g, ' ').slice(0, 80);
+  }
+
+  function stripHidden(html) {
+    return String(html || '')
+      .replace(/<!--[\s\S]*?(?:-->|$)/g, '')
+      .replace(/<script\b[^>]*>[\s\S]*?(?:<\/script>|$)/gi, '')
+      .replace(/<style\b[^>]*>[\s\S]*?(?:<\/style>|$)/gi, '')
+      .replace(/<textarea\b[^>]*>[\s\S]*?(?:<\/textarea>|$)/gi, '')
+      .replace(/<title\b[^>]*>[\s\S]*?(?:<\/title>|$)/gi, '');
+  }
+
+  function decodeEntities(s) {
+    return String(s).replace(/&(#x[0-9a-fA-F]+|#\d+|[a-zA-Z]+);/g, function (all, ent) {
+      var low = ent.toLowerCase();
+      if (low === 'amp') return '&';
+      if (low === 'lt') return '<';
+      if (low === 'gt') return '>';
+      if (low === 'quot') return '"';
+      if (low === 'apos') return "'";
+      if (ent.charAt(0) !== '#') return all;
+      var hex = ent.charAt(1) === 'x' || ent.charAt(1) === 'X';
+      var cp = parseInt(hex ? ent.slice(2) : ent.slice(1), hex ? 16 : 10);
+      if (!isFinite(cp) || cp <= 0 || cp > 0x10FFFF) return all;
+      if (cp > 0xFFFF) {
+        cp -= 0x10000;
+        return String.fromCharCode(0xD800 + (cp >> 10), 0xDC00 + (cp & 0x3FF));
+      }
+      return String.fromCharCode(cp);
+    });
+  }
+
+  function answerTextFromSection(sectionHtml) {
+    var open = /^<section\b[^>]*>/i.exec(sectionHtml);
+    var end = sectionHtml.search(/<\/section>$/i);
+    var inner = open && end > open[0].length ? sectionHtml.slice(open[0].length, end) : sectionHtml;
+    inner = inner.replace(/<h[1-6]\b[^>]*>[\s\S]*?<\/h[1-6]>/gi, ' ');
+    return decodeEntities(inner.replace(/<[^>]+>/g, ' ')).replace(/\s+/g, ' ').trim();
   }
 
   function toManifest(answers, meta) {
@@ -363,35 +415,62 @@
   // Checks a manifest object (from toManifest, or hand-written) against sec. 3111(a)(1)-(12).
   function checkManifest(m) {
     var problems = [];
-    if (!m || typeof m !== 'object') return { ok: false, problems: ['not a manifest object'], missing: [] };
-    if (m.schema !== MANIFEST_SCHEMA) problems.push('unknown schema: ' + String(m.schema));
-    var byId = {};
-    (Array.isArray(m.items) ? m.items : []).forEach(function (it) { if (it && it.id) byId[it.id] = it; });
+    if (!m || typeof m !== 'object' || Array.isArray(m)) return { ok: false, problems: ['not a manifest object'], missing: [] };
+    if (m.schema !== MANIFEST_SCHEMA) problems.push('unknown schema: ' + flat(m.schema));
+    var grouped = Object.create(null);
+    var items = Array.isArray(m.items) ? m.items : [];
+    items.forEach(function (it) {
+      if (!it || typeof it !== 'object' || Array.isArray(it)) return;
+      if (typeof it.id !== 'string' || !FIELD_BY_ID[it.id]) return;
+      if (!grouped[it.id]) grouped[it.id] = [];
+      grouped[it.id].push(it);
+    });
     var missing = [];
     FIELDS.forEach(function (f) {
-      var it = byId[f.id];
-      if (!it || !isAnswered(it.answer)) { missing.push(f.sub); return; }
-      if (isPlaceholder(it.answer)) problems.push(f.sub + ' contains placeholder text');
+      var list = grouped[f.id] || [];
+      if (list.length === 0) { missing.push(f.sub); return; }
+      if (list.length > 1) problems.push(f.sub + ' is duplicated');
+      var answered = false;
+      list.forEach(function (it) {
+        var text = asText(it.answer);
+        if (!isAnswered(text)) return;
+        answered = true;
+        if (isPlaceholder(text)) problems.push(f.sub + ' contains placeholder text');
+      });
+      if (!answered) missing.push(f.sub);
     });
     if (missing.length) problems.push('unanswered: ' + missing.join(' '));
-    if (!isAnswered(m.developer)) problems.push('developer name is empty');
-    if (!isAnswered(m.system)) problems.push('system name is empty');
+    if (!isAnswered(asText(m.developer))) problems.push('developer name is empty');
+    if (!isAnswered(asText(m.system))) problems.push('system name is empty');
     return { ok: problems.length === 0, problems: problems, missing: missing };
   }
 
-  // Checks a rendered disclosure page or fragment: all twelve sections present once, not a draft, no placeholders.
+  // Checks a rendered disclosure page or fragment: all twelve sections present once,
+  // each with answer text, not a draft, no placeholders. Copies in comments, scripts,
+  // styles, titles, or textareas do not count.
   function checkHtml(html) {
-    var h = String(html || '');
+    var h = stripHidden(html);
     var problems = [], missing = [];
     FIELDS.forEach(function (f) {
-      var n = h.split('data-control="' + f.id + '"').length - 1;
+      var re = new RegExp('<section\\b[^>]*\\bdata-control\\s*=\\s*["\']' + f.id + '["\'][^>]*>[\\s\\S]*?<\\/section>', 'gi');
+      var n = 0, filled = false, placeholder = false, m;
+      while ((m = re.exec(h))) {
+        n++;
+        var text = answerTextFromSection(m[0]);
+        if (text && isPlaceholder(text)) placeholder = true;
+        else if (text) filled = true;
+        if (m[0].length === 0) re.lastIndex++;
+      }
       if (n === 0) missing.push(f.sub);
       else if (n > 1) problems.push(f.sub + ' appears ' + n + ' times');
+      if (n > 0 && !filled && !placeholder) missing.push(f.sub);
+      if (placeholder) problems.push(f.sub + ' contains placeholder text');
     });
     if (missing.length) problems.push('missing sections: ' + missing.join(' '));
-    if (/class="ab2013-disclosure__draft"/.test(h)) problems.push('page is marked as a draft');
-    if (/Sample only/i.test(h)) problems.push('page is marked as a sample');
-    if (isPlaceholder(h.replace(/<style[\s\S]*?<\/style>/gi, '').replace(/<[^>]+>/g, ' '))) problems.push('placeholder text found');
+    if (/class\s*=\s*["'][^"']*\bab2013-disclosure__draft\b/.test(h)) problems.push('page is marked as a draft');
+    var visible = decodeEntities(h.replace(/<[^>]+>/g, ' ')).replace(/\s+/g, ' ');
+    if (/Sample only/i.test(visible)) problems.push('page is marked as a sample');
+    if (isPlaceholder(visible)) problems.push('placeholder text found');
     return { ok: problems.length === 0, problems: problems, missing: missing };
   }
 
@@ -478,7 +557,8 @@
   }
 
   function render(answers, meta) {
-    meta = meta || {};
+    if (!answers || typeof answers !== 'object') answers = {};
+    if (!meta || typeof meta !== 'object') meta = {};
     var bad = validate(answers);
     if (bad.length) throw new Error('placeholder text in: ' + bad.join(', '));
     var mode = meta.mode === 'standalone' ? 'standalone' : 'embed';
