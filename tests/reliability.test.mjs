@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { closeSync, ftruncateSync, mkdtempSync, openSync, writeFileSync } from 'node:fs';
+import { closeSync, ftruncateSync, mkdtempSync, openSync, readFileSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { spawnSync } from 'node:child_process';
@@ -150,6 +150,36 @@ test('folder scan limits concurrency, counts unreadable files, and ignores a can
   open();
   await new Promise((resolve) => setImmediate(resolve));
   assert.equal(published, 0);
+});
+
+test('logos must match their image bytes, and contrast text does not round up to 4.5', () => {
+  const png = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==';
+  assert.equal(g.validateLogoDataUrl(png).ok, true);
+  const svg = 'data:image/png;base64,' + Buffer.from('<svg xmlns="http://www.w3.org/2000/svg"><script>alert(1)</script></svg>').toString('base64');
+  assert.equal(g.validateLogoDataUrl(svg).ok, false);
+  const hidden = g.render(ALL, { mode: 'standalone', developer: 'Acme', brand: { logoDataUrl: svg } });
+  assert.equal(hidden.html.includes(svg), false);
+  assert.equal(hidden.html.includes('<script>alert'), false);
+  const jpeg = 'data:image/jpeg;base64,' + Buffer.from([0xFF, 0xD8, 0xFF, 0xD9]).toString('base64');
+  const gif = 'data:image/gif;base64,' + Buffer.from('GIF89a').toString('base64');
+  const webp = Buffer.alloc(12);
+  webp.write('RIFF', 0);
+  webp.write('WEBP', 8);
+  assert.equal(g.validateLogoDataUrl(jpeg).ok, true);
+  assert.equal(g.validateLogoDataUrl(gif).ok, true);
+  assert.equal(g.validateLogoDataUrl('data:image/webp;base64,' + webp.toString('base64')).ok, true);
+  assert.equal(g.formatRatio(4.499), '4.49');
+  assert.equal(g.formatRatio(4.5), '4.50');
+  assert.equal(g.formatRatio(21), '21.00');
+});
+
+test('claim page downloads local files and does not fetch the repository', () => {
+  const page = readFileSync(new URL('../site/claim-3111.html', import.meta.url), 'utf8');
+  assert.doesNotMatch(page, /raw\.githubusercontent/);
+  assert.doesNotMatch(page, /\bfetch\s*\(/);
+  assert.match(page, /href="ab2013-disclosure.html"/);
+  assert.match(page, /download="training-data-disclosure.html"/);
+  assert.match(page, /download="training-data-badge.html"/);
 });
 
 test('cli rejects a directory and an oversized file, and accepts a JSON BOM', () => {

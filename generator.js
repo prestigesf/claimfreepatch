@@ -402,14 +402,46 @@
     return { ok: true };
   }
 
+  function logoKind(dataUrl) {
+    var m = /^data:image\/(png|jpeg|webp|gif);base64,/.exec(String(dataUrl || ''));
+    return m ? m[1] : '';
+  }
+
+  function logoHead(b64) {
+    var slice = String(b64 || '').slice(0, 20);
+    while (slice.length % 4) slice += '=';
+    var bin;
+    try { bin = atob(slice); } catch (e) { return null; }
+    var out = [];
+    for (var i = 0; i < bin.length && i < 12; i++) out.push(bin.charCodeAt(i) & 255);
+    return out;
+  }
+
+  function logoMagicOk(kind, bytes) {
+    if (!bytes) return false;
+    if (kind === 'png') {
+      return bytes.length >= 8 && bytes[0] === 0x89 && bytes[1] === 0x50 && bytes[2] === 0x4E && bytes[3] === 0x47 &&
+        bytes[4] === 0x0D && bytes[5] === 0x0A && bytes[6] === 0x1A && bytes[7] === 0x0A;
+    }
+    if (kind === 'jpeg') return bytes.length >= 3 && bytes[0] === 0xFF && bytes[1] === 0xD8 && bytes[2] === 0xFF;
+    if (kind === 'gif') return bytes.length >= 4 && bytes[0] === 0x47 && bytes[1] === 0x49 && bytes[2] === 0x46 && bytes[3] === 0x38;
+    if (kind === 'webp') {
+      return bytes.length >= 12 && bytes[0] === 0x52 && bytes[1] === 0x49 && bytes[2] === 0x46 && bytes[3] === 0x46 &&
+        bytes[8] === 0x57 && bytes[9] === 0x45 && bytes[10] === 0x42 && bytes[11] === 0x50;
+    }
+    return false;
+  }
+
   function validateLogoDataUrl(dataUrl, size) {
     if (!dataUrl) return { ok: true, dataUrl: '' };
     var s = String(dataUrl);
+    if (s.length > LOGO_MAX_BYTES * 2) return { ok: false, error: 'Use a smaller image' };
     if (!LOGO_DATAURL.test(s)) return { ok: false, error: 'Use PNG, JPEG, WebP, or GIF' };
     if (size != null && size > LOGO_MAX_BYTES) return { ok: false, error: 'Use a smaller image' };
     var b64 = s.split(',')[1] || '';
     var bytes = Math.floor(b64.length * 0.75);
     if (bytes > LOGO_MAX_BYTES) return { ok: false, error: 'Use a smaller image' };
+    if (!logoMagicOk(logoKind(s), logoHead(b64))) return { ok: false, error: 'Use PNG, JPEG, WebP, or GIF' };
     return { ok: true, dataUrl: s };
   }
 
@@ -462,12 +494,19 @@
       '</svg>';
   }
 
+  var creditSvgCache = '';
   function creditHtml() {
+    if (!creditSvgCache) creditSvgCache = qrSvg(CREDIT_HREF);
     return '<div class="ab2013-disclosure__credit">' +
       '<a href="' + CREDIT_HREF + '" rel="noopener noreferrer">' +
-      qrSvg(CREDIT_HREF) +
+      creditSvgCache +
       '<span>' + CREDIT_LABEL + '</span>' +
       '</a></div>';
+  }
+
+  function formatRatio(n) {
+    if (typeof n !== 'number' || !isFinite(n) || n < 0) return '0.00';
+    return (Math.floor(n * 100) / 100).toFixed(2);
   }
 
 
@@ -760,7 +799,8 @@
     validateLogoDataUrl: validateLogoDataUrl,
     normalizeBrand: normalizeBrand,
     qrSvg: qrSvg,
-    makeQr: makeQr
+    makeQr: makeQr,
+    formatRatio: formatRatio
   };
   if (typeof module !== 'undefined' && module.exports) module.exports = api;
   root.DSFPatch = api;
@@ -864,7 +904,7 @@
         setPreview(out, col.meta.brand);
         if (contrast) {
           if (out.mode === 'standalone' && !out.contrast.pass) {
-            contrast.textContent = 'Contrast ' + out.contrast.min.toFixed(1) + ':1 — below 4.5:1';
+            contrast.textContent = 'Contrast ' + formatRatio(out.contrast.min) + ':1 — below 4.5:1';
           } else if (out.mode === 'standalone') {
             contrast.textContent = '';
           } else {
@@ -879,10 +919,20 @@
       }
     }
 
+    var lastDownloadUrl = null;
     function download(out, name, type, body) {
+      if (lastDownloadUrl) URL.revokeObjectURL(lastDownloadUrl);
       var url = URL.createObjectURL(new Blob([body == null ? out.html : body], { type: type || 'text/html' }));
-      var a = document.createElement('a'); a.href = url; a.download = name || 'training-data.html'; a.click();
-      setTimeout(function () { URL.revokeObjectURL(url); }, 1500);
+      lastDownloadUrl = url;
+      var a = document.createElement('a');
+      a.href = url;
+      a.download = name || 'training-data.html';
+      document.body.appendChild(a);
+      a.click();
+      document.body.removeChild(a);
+      setTimeout(function () {
+        if (lastDownloadUrl === url) { URL.revokeObjectURL(url); lastDownloadUrl = null; }
+      }, 60000);
     }
 
     var scanGen = 0;
@@ -967,6 +1017,11 @@
         if (!d.ok) { if (note) note.textContent = d.error; logoDataUrl = ''; refresh(); return; }
         logoDataUrl = d.dataUrl;
         if (note) note.textContent = '';
+        refresh();
+      };
+      reader.onerror = function () {
+        logoDataUrl = '';
+        if (note) note.textContent = 'Could not read the image';
         refresh();
       };
       reader.readAsDataURL(file);
