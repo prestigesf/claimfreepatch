@@ -2,7 +2,7 @@
  * built in this browser from your answers. Nothing is uploaded: this file makes
  * no network requests, and the site's CSP sets connect-src 'none'.
  * A folder scan only reads files locally to suggest evidence; it never writes
- * disclosure text. Not legal advice. No compliance guarantee. */
+ * disclosure text. Not legal advice. No compliance promise. */
 (function (root) {
   'use strict';
   var HINTS = {
@@ -580,6 +580,7 @@
       schema: MANIFEST_SCHEMA,
       statute: { citation: STATUTE.citation, amendment: STATUTE.amendment, url: STATUTE.url },
       developer: String(meta.developer || ''),
+      website: String(meta.website || ''),
       system: String(meta.system || ''),
       version: String(meta.version || ''),
       made_available_to_californians: String(meta.released || ''),
@@ -669,8 +670,9 @@
     if (brand.logoDataUrl) {
       logo = '<img class="ab2013-disclosure__logo" src="' + brand.logoDataUrl + '" alt="' + (dev || 'Logo') + '">\n';
     }
+    var site = esc(meta.website || '');
     var sysLabel = [sys, meta.version ? esc(meta.version) : ''].filter(Boolean).join(' ');
-    var metaLine = [dev, sysLabel].filter(Boolean).join(' · ');
+    var metaLine = [dev, site, sysLabel].filter(Boolean).join(' · ');
     var complete = omitted.length === 0;
     var draft = complete ? '' : '<p class="ab2013-disclosure__draft" role="note"><strong>Draft, incomplete.</strong> Not yet a sec. 3111 disclosure. Unanswered: ' +
       omitted.map(subOf).join(' ') + '.</p>\n';
@@ -841,6 +843,7 @@
         answers: answers,
         meta: {
           developer: $('dev').value,
+          website: $('site') ? $('site').value : '',
           system: $('sys').value,
           version: $('ver') ? $('ver').value : '',
           released: $('rel') ? $('rel').value : '',
@@ -987,7 +990,7 @@
       });
     });
 
-    ['font-heading', 'font-body', 'font-heading-custom', 'font-body-custom', 'dev', 'sys', 'ver', 'rel', 'contact'].forEach(function (id) {
+    ['font-heading', 'font-body', 'font-heading-custom', 'font-body-custom', 'dev', 'site', 'sys', 'ver', 'rel', 'contact'].forEach(function (id) {
       var el = $(id);
       if (el) el.addEventListener('input', refresh);
     });

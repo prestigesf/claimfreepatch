@@ -219,7 +219,7 @@ test('site copy is short, has brand controls, and avoids banned claims', () => {
   assert.match(html, /id="css-brand"/);
   assert.match(html, /id="preview"/);
   assert.doesNotMatch(html, CLAIMS);
-  assert.doesNotMatch(read('generator.js').replace(/No compliance guarantee\.?/g, ''), CLAIMS);
+  assert.doesNotMatch(read('generator.js'), CLAIMS);
   const out = g.render(ALL, { mode: 'standalone', developer: 'Acme' });
   assert.doesNotMatch(out.html, CLAIMS);
 });
